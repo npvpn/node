@@ -299,6 +299,9 @@ class Runtime:
     def validate(self, route):
         self._checked_config(route).unlink()
 
+    def _can_activate(self, route, listener):
+        return listener not in ("unknown", "external")
+
     def activate(self, route):
         try:
             path = self._checked_config(route)
@@ -306,7 +309,7 @@ class Runtime:
             raise ConfigCheckError(f"Could not validate HAProxy candidate: {error}") from error
         try:
             _, listener = self.observe(route)
-            if listener in ("unknown", "external"):
+            if not self._can_activate(route, listener):
                 raise RuntimeError(f"Cannot take pilot listener ({listener})")
             active = self.directory / "active.cfg"
             self._install(path, "active.cfg")

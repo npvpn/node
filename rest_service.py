@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from functools import partial
 from threading import Lock
 from uuid import UUID, uuid4
@@ -13,15 +13,19 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.websockets import WebSocketDisconnect
 
-from config import HAPROXY_PILOT_POLICY, HAPROXY_PILOT_STATE_DIR, XRAY_ASSETS_PATH, XRAY_EXECUTABLE_PATH
+from config import (HAPROXY_PILOT_POLICY, HAPROXY_PILOT_STATE_DIR, HAPROXY_ROUTES_POLICY,
+                    HAPROXY_ROUTES_STATE_DIR, INBOUNDS, SERVICE_PORT, XRAY_API_PORT, XRAY_ASSETS_PATH, XRAY_EXECUTABLE_PATH)
 from haproxy_pilot import Conflict, Pilot, Rejected
-from haproxy_runtime import Command, Model
+from haproxy_runtime import Command, Model, IP, Port
+from managed_routes import ManagedCommand, ManagedRoutes, RouteID, attest_inbound
+from pydantic import model_validator
 from logger import logger
 from xray import XRayConfig, XRayCore
 
 @asynccontextmanager
 async def lifespan(app):
     service.enable_pilot()
+    service.enable_managed_routes()
     yield
 
 
@@ -51,6 +55,36 @@ class PilotResult(PilotSession):
     operation_id: UUID
 
 
+class RouteSession(PilotSession):
+    route_id: RouteID
+
+
+class ManagedStatus(RouteSession):
+    listen_address: IP | None = None
+    listen_port: Port | None = None
+
+    @model_validator(mode="after")
+    def check_binding(self):
+        if (self.listen_address is None) != (self.listen_port is None):
+            raise ValueError("Both listen_address and listen_port are required for an endpoint observation")
+        return self
+
+
+class ManagedApply(ManagedCommand, PilotSession):
+    pass
+
+
+class XrayListener(PilotSession):
+    address: IP
+    port: Port
+    inbound_tag: str
+    client_id: UUID | None = None
+
+
+class ManagedResult(RouteSession):
+    operation_id: UUID
+
+
 class Service(object):
     def __init__(self):
         self.router = APIRouter()
@@ -65,7 +99,9 @@ class Service(object):
         self.core_version = self.core.get_version()
         self.config = None
         self.pilot = None
+        self.managed_routes = None
         self._session_lock = Lock()
+        self._core_lock = Lock()
 
         self.router.add_api_route("/", self.base, methods=["POST"])
         self.router.add_api_route("/ping", self.ping, methods=["POST"])
@@ -79,6 +115,11 @@ class Service(object):
         self.router.add_api_route("/haproxy-pilot/validate", self.pilot_validate, methods=["POST"])
         self.router.add_api_route("/haproxy-pilot/apply", self.pilot_apply, methods=["POST"])
         self.router.add_api_route("/haproxy-pilot/result", self.pilot_result, methods=["POST"])
+
+        self.router.add_api_route("/managed-routes/xray-listener", self.xray_listener, methods=["POST"])
+        self.router.add_api_route("/managed-routes/status", self.managed_status, methods=["POST"])
+        self.router.add_api_route("/managed-routes/apply", self.managed_apply, methods=["POST"])
+        self.router.add_api_route("/managed-routes/result", self.managed_result, methods=["POST"])
 
         self.router.add_websocket_route("/logs", self.logs)
 
@@ -99,7 +140,15 @@ class Service(object):
         }
 
     def base(self):
-        return self.response(**({"capabilities": {"haproxy_pilot": 1}} if self.pilot else {}))
+        capabilities = {}
+        if self.pilot:
+            capabilities["haproxy_pilot"] = 1
+        if self.managed_routes:
+            capabilities["managed_routes"] = 2
+        report = {"capabilities": capabilities} if capabilities else {}
+        if self.managed_routes:
+            report["effective_inbound_tags"] = list(INBOUNDS) if INBOUNDS else None
+        return self.response(**report)
 
     def enable_pilot(self):
         if HAPROXY_PILOT_POLICY:
@@ -107,6 +156,54 @@ class Service(object):
                 self.pilot = Pilot(HAPROXY_PILOT_POLICY, HAPROXY_PILOT_STATE_DIR)
             except Exception:
                 logger.exception("Could not initialize HAProxy pilot")
+
+    def enable_managed_routes(self):
+        if HAPROXY_ROUTES_POLICY:
+            try:
+                if HAPROXY_PILOT_POLICY and not self.pilot:
+                    raise ValueError("Cannot verify the reserved pilot listener")
+                reserved = [(self.pilot.policy.listen_address, self.pilot.policy.listen_port)] if self.pilot else []
+                self.managed_routes = ManagedRoutes(
+                    HAPROXY_ROUTES_POLICY, HAPROXY_ROUTES_STATE_DIR, reserved, (SERVICE_PORT, XRAY_API_PORT), self.core
+                )
+                self.core.capture_inbounds = True
+            except Exception:
+                logger.exception("Could not initialize managed HAProxy routes")
+
+    @contextmanager
+    def _managed(self, request):
+        self.match_session_id(request.session_id)
+        if self.managed_routes is None:
+            raise HTTPException(404, "Managed HAProxy routes are disabled")
+        try:
+            yield self.managed_routes, partial(self._pilot_admission, request.session_id)
+        except Conflict as error:
+            raise HTTPException(409, str(error)) from error
+        except Rejected as error:
+            raise HTTPException(422, str(error)) from error
+
+    def xray_listener(self, request: XrayListener):
+        with self._managed(request) as (_, admission):
+            with admission():
+                snapshot = self.core.running_inbounds
+            listening = attest_inbound(self.core, snapshot, request)
+            return {"listening": listening}
+
+    def managed_status(self, request: ManagedStatus):
+        with self._managed(request) as (routes, admission):
+            return routes.status(request.route_id, request.listen_address, request.listen_port,
+                                 process=self.core.process, admission=admission)
+
+    def managed_apply(self, request: ManagedApply):
+        with self._managed(request) as (routes, admission):
+            return routes.apply(request.model_dump(exclude={"session_id"}), admission)
+
+    def managed_result(self, request: ManagedResult):
+        with self._managed(request) as (routes, admission):
+            result = routes.result(request.route_id, request.operation_id, admission)
+            if result is None:
+                raise HTTPException(404, "Unknown operation")
+            return result
 
     def _session_pilot(self, session):
         self.match_session_id(session.session_id)
@@ -147,6 +244,10 @@ class Service(object):
         return result
 
     def connect(self, request: Request):
+        with self._core_lock:
+            return self._connect(request)
+
+    def _connect(self, request: Request):
         with self._session_lock:
             self.session_id = uuid4()
             self.client_ip = request.client.host
@@ -168,6 +269,10 @@ class Service(object):
         )
 
     def disconnect(self):
+        with self._core_lock:
+            return self._disconnect()
+
+    def _disconnect(self):
         if self.connected:
             logger.info(f'{self.client_ip} disconnected, Session ID = "{self.session_id}".')
 
@@ -188,6 +293,13 @@ class Service(object):
         self.match_session_id(session_id)
         return {}
 
+    @contextmanager
+    def _xray_transition(self, config, session_id):
+        transition = self.managed_routes.xray_transition(config, self.core.process) if self.managed_routes else nullcontext()
+        with transition, self._core_lock:
+            self.match_session_id(session_id)
+            yield
+
     def start(self, session_id: UUID = Body(embed=True), config: str = Body(embed=True)):
         self.match_session_id(session_id)
 
@@ -207,7 +319,8 @@ class Service(object):
 
         with self.core.get_logs() as logs:
             try:
-                self.core.start(config)
+                with self._xray_transition(config, session_id):
+                    self.core.start(config)
 
                 start_time = time.time()
                 end_time = start_time + 3
@@ -221,6 +334,10 @@ class Service(object):
                             break
                     time.sleep(0.1)
 
+            except HTTPException:
+                raise
+            except Conflict as exc:
+                raise HTTPException(409, str(exc)) from exc
             except Exception as exc:
                 logger.error(f"Failed to start core: {exc}")
                 raise HTTPException(
@@ -237,6 +354,10 @@ class Service(object):
         return self.response()
 
     def stop(self, session_id: UUID = Body(embed=True)):
+        with self._core_lock:
+            return self._stop(session_id)
+
+    def _stop(self, session_id: UUID = Body(embed=True)):
         self.match_session_id(session_id)
 
         try:
@@ -262,7 +383,8 @@ class Service(object):
 
         try:
             with self.core.get_logs() as logs:
-                self.core.restart(config)
+                with self._xray_transition(config, session_id):
+                    self.core.restart(config)
 
                 start_time = time.time()
                 end_time = start_time + 3
@@ -276,6 +398,10 @@ class Service(object):
                             break
                     time.sleep(0.1)
 
+        except HTTPException:
+            raise
+        except Conflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         except Exception as exc:
             logger.error(f"Failed to restart core: {exc}")
             raise HTTPException(

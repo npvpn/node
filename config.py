@@ -23,3 +23,6 @@ INBOUNDS = config("INBOUNDS", cast=lambda v: [x.strip() for x in v.split(',')] i
 
 HAPROXY_PILOT_POLICY = config("HAPROXY_PILOT_POLICY", default="")
 HAPROXY_PILOT_STATE_DIR = config("HAPROXY_PILOT_STATE_DIR", default="/var/lib/marzban-node/haproxy-pilot")
+
+HAPROXY_ROUTES_POLICY = config("HAPROXY_ROUTES_POLICY", default="")
+HAPROXY_ROUTES_STATE_DIR = config("HAPROXY_ROUTES_STATE_DIR", default="/var/lib/marzban-node/haproxy-routes")

@@ -29,14 +29,28 @@ class Rejected(ValueError):
 
 
 class Pilot:
+    command_type = Command
+    runtime_type = Runtime
+
     def __init__(self, policy_path, directory):
         self.policy = Policy.model_validate_json(Path(policy_path).read_bytes())
+        initial = Route(
+            revision=0,
+            target=None,
+            enabled=False,
+            destination=None,
+            listen_address=self.policy.listen_address,
+            listen_port=self.policy.listen_port,
+        )
+        self._initialize(directory, initial, fixed_listener=True)
+
+    def _initialize(self, directory, initial, *, fixed_listener=False):
         self.directory = Path(directory).resolve()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         stat = self.directory.stat()
         if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
             raise ValueError("HAProxy state directory must be private and owned by the node")
-        self.runtime = Runtime(self.directory)
+        self.runtime = self.runtime_type(self.directory)
         with self._locked() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS confirmed (id INTEGER PRIMARY KEY CHECK(id=1), route TEXT NOT NULL);
@@ -46,18 +60,11 @@ class Pilot:
                     revision INTEGER NOT NULL, detail TEXT NOT NULL DEFAULT ''
                 );
             """)
-            initial = Route(
-                revision=0,
-                target=None,
-                enabled=False,
-                destination=None,
-                listen_address=self.policy.listen_address,
-                listen_port=self.policy.listen_port,
-            )
-            with db:
-                db.execute("INSERT OR IGNORE INTO confirmed VALUES (1,?)", (initial.model_dump_json(),))
+            if initial is not None:
+                with db:
+                    db.execute("INSERT OR IGNORE INTO confirmed VALUES (1,?)", (initial.model_dump_json(),))
             previous = self._current(db)
-            if (previous.listen_address, previous.listen_port) != (
+            if fixed_listener and (previous.listen_address, previous.listen_port) != (
                 initial.listen_address,
                 initial.listen_port,
             ):
@@ -220,7 +227,10 @@ class Pilot:
             raise Conflict("Another operation is waiting for runtime observation")
         if row:
             return previous, Route.model_validate_json(row["candidate"]), row
-        candidate = Route(
+        return previous, self._candidate(previous, command), row
+
+    def _candidate(self, previous, command):
+        return Route(
             revision=previous.revision + 1,
             enabled=command.enabled,
             target=command.target,
@@ -228,7 +238,6 @@ class Pilot:
             listen_address=self.policy.listen_address,
             listen_port=self.policy.listen_port,
         )
-        return previous, candidate, row
 
     def _check_destination(self, previous, candidate):
         if (
@@ -257,7 +266,7 @@ class Pilot:
         )
 
     def validate(self, payload, admission=nullcontext):
-        command = Command.model_validate(payload)
+        command = self.command_type.model_validate(payload)
         with self._locked(admission) as db:
             previous, candidate, row = self._prepare(db, command)
             if row is None:
@@ -270,7 +279,7 @@ class Pilot:
             return {"valid": True, "revision": previous.revision}
 
     def apply(self, payload, admission=nullcontext):
-        command = Command.model_validate(payload)
+        command = self.command_type.model_validate(payload)
         with self._locked(admission) as db:
             self._recover(db)
             # Ownership can change during reconciliation. Reserve the command under the

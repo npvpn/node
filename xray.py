@@ -1,4 +1,5 @@
 import atexit
+import hashlib
 import json
 import re
 import subprocess
@@ -118,6 +119,19 @@ class XRayConfig(dict):
             self["routing"]["rules"].insert(0, rule)
 
 
+def summarize_inbounds(config):
+    """Keep only filterable listener attributes and hashes of configured client IDs."""
+    summary = {}
+    for inbound in config.get("inbounds", ()):
+        clients = (inbound.get("settings") or {}).get("clients") or ()
+        client_hashes = frozenset(
+            hashlib.sha256(client["id"].lower().encode()).digest() for client in clients
+            if isinstance(client, dict) and isinstance(client.get("id"), str)
+        )
+        summary[inbound.get("tag")] = (inbound.get("listen") or "0.0.0.0", inbound.get("port"), client_hashes)
+    return summary
+
+
 class XRayCore:
     def __init__(self,
                  executable_path: str = "/usr/bin/xray",
@@ -127,6 +141,8 @@ class XRayCore:
 
         self.version = self.get_version()
         self.process = None
+        self.running_inbounds = None
+        self.capture_inbounds = False
         self.restarting = False
 
         self._logs_buffer = deque(maxlen=100)
@@ -222,9 +238,13 @@ class XRayCore:
             stderr=subprocess.STDOUT,
             universal_newlines=True
         )
+        process = self.process
         self.process.stdin.write(config.to_json())
         self.process.stdin.flush()
         self.process.stdin.close()
+        if self.capture_inbounds:
+            from managed_routes import tcp_bindings
+            self.running_inbounds = (process, summarize_inbounds(config), tuple(tcp_bindings(config)))
 
         self.__capture_process_logs()
 
@@ -254,6 +274,7 @@ class XRayCore:
             process.wait()
 
         self.process = None
+        self.running_inbounds = None
         logger.warning("Xray core stopped")
 
         # execute on stop functions
