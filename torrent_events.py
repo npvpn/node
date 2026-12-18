@@ -1,0 +1,161 @@
+"""Private queue for the authenticated node control session."""
+
+import json
+import os
+import re
+import sqlite3
+from contextlib import closing, contextmanager
+from datetime import datetime
+from pathlib import Path
+from threading import RLock
+from uuid import uuid4
+
+LINE = re.compile(
+    r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?) from \S+ accepted \S+ \[([^\[\]\s]+) (?:->|>>) (TORRENT|BOTNET)\](?: email: (\S+))?$"
+)
+
+
+class EventQueue:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = RLock()
+        self.generation = None
+        self.log = None
+        self.registry = None
+        self.stream = None
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.transaction() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS events(id TEXT UNIQUE, payload TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS cursor(id INTEGER PRIMARY KEY, generation TEXT, inode INTEGER, pos INTEGER)"
+            )
+
+    @contextmanager
+    def transaction(self):
+        with self.lock, closing(sqlite3.connect(self.path)) as db, db:
+            yield db
+
+    def follow(self, path, generation):
+        with self.transaction() as db:
+            self.generation = generation
+            self.log = (
+                Path(path) if path and path not in ("/dev/stdout", "none") else None
+            )
+            if self.log and self.log.exists():
+                self.stream = self.log.open("rb")
+                stat = os.fstat(self.stream.fileno())
+                row = db.execute("SELECT generation FROM cursor").fetchone()
+                if row != (generation,):
+                    self.save(db, stat.st_ino, stat.st_size)
+
+    def save(self, db, inode, offset):
+        db.execute(
+            "REPLACE INTO cursor VALUES(1,?,?,?)", (self.generation, inode, offset)
+        )
+
+    def insert(self, db, match):
+        stamp, tag, reason, email = match.groups()
+        observed = datetime.fromisoformat(stamp.replace("/", "-")).timestamp()
+        event = dict(
+            event_id=str(uuid4()),
+            generation=self.generation,
+            observed_at=observed,
+            inbound_tag=tag,
+            outbound_tag=reason,
+            email=email,
+        )
+        db.execute(
+            "INSERT INTO events VALUES(?,?)", (event["event_id"], json.dumps(event))
+        )
+
+    def stdout(self, line):
+        if self.log or not self.generation:
+            return
+        if self.registry and self.registry.ready:
+            self.registry.observe(line)
+        match = LINE.search(line)
+        if match:
+            with self.transaction() as db:
+                self.insert(db, match)
+
+    def _drain(self, db, stream, rotated):
+        stat = os.fstat(stream.fileno())
+        row = db.execute("SELECT inode,pos FROM cursor").fetchone()
+        start = (
+            row[1] if row and row[0] == stat.st_ino and row[1] <= stat.st_size else 0
+        )
+        stream.seek(start)
+        while stream.tell() - start < 33554432:
+            line = stream.readline()
+            if not line.endswith(b"\n"):
+                if not rotated:
+                    stream.seek(-len(line), 1)
+                break
+            if self.registry and self.registry.ready:
+                self.registry.observe(line.decode(errors="replace").strip())
+            if b"TORRENT]" in line or b"BOTNET]" in line:
+                match = LINE.search(line.decode(errors="replace").strip())
+                if match:
+                    self.insert(db, match)
+        if not row or row != (stat.st_ino, stream.tell()):
+            self.save(db, stat.st_ino, stream.tell())
+        return stream.tell() >= stat.st_size
+
+    def read(self):
+        if not self.log or not self.log.exists():
+            return not self.log
+        with self.lock:
+            if (
+                self.stream
+                and os.fstat(self.stream.fileno()).st_ino != self.log.stat().st_ino
+            ):
+                with self.transaction() as db:
+                    if not self._drain(db, self.stream, True):
+                        return
+                self.stream.close()
+                self.stream = None
+            if not self.stream:
+                self.stream = self.log.open("rb")
+            with self.transaction() as db:
+                return self._drain(db, self.stream, False)
+
+    def batch(self, limit=100):
+        with self.transaction() as db:
+            return [
+                json.loads(row[0])
+                for row in db.execute(
+                    "SELECT payload FROM events ORDER BY rowid LIMIT ?", (limit,)
+                )
+            ]
+
+    def ack(self, ids):
+        with self.transaction() as db:
+            db.executemany("DELETE FROM events WHERE id=?", [(str(i),) for i in ids])
+
+
+def hot_state(config):
+    """Keep the live policy and service identifiers, never client UUIDs or TLS keys."""
+    return {
+        "instance": str(uuid4()),
+        "routing": config["routing"],
+        "outbounds": [
+            o["tag"]
+            for o in config.get("outbounds", [])
+            if o.get("tag", "").startswith("CASCADE_OUT_p_")
+        ],
+        "clients": [
+            [ib["tag"], c["email"]]
+            for ib in config["inbounds"]
+            for c in (ib.get("settings") or {}).get("clients", [])
+            if (c.get("email") or "").startswith("cascade-")
+        ],
+        "flows": {
+            ib["tag"]: ""
+            if (ib.get("streamSettings") or {}).get("network") in ("xhttp", "splithttp")
+            else "xtls-rprx-vision"
+            for ib in config["inbounds"]
+            if ib.get("protocol") == "vless" and ib.get("tag")
+        },
+    }

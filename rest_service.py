@@ -121,6 +121,9 @@ class Service(object):
         self.router.add_api_route("/managed-routes/apply", self.managed_apply, methods=["POST"])
         self.router.add_api_route("/managed-routes/result", self.managed_result, methods=["POST"])
 
+        self.router.add_api_route("/torrent-sync", self.torrent_sync, methods=["POST"])
+        self.router.add_api_route("/torrent-disconnect", self.torrent_disconnect, methods=["POST"])
+        self.router.add_api_route("/torrent-events", self.torrent_events, methods=["POST"])
         self.router.add_websocket_route("/logs", self.logs)
 
     def match_session_id(self, session_id: UUID):
@@ -139,8 +142,73 @@ class Service(object):
             **kwargs
         }
 
+    def torrent_sync(self, session_id: UUID = Body(embed=True), expected: str = Body(embed=True),
+                     revision: str | None = Body(default=None), state: dict | None = Body(default=None)):
+        with self._core_lock:
+            self.match_session_id(session_id)
+            events = self.core.events
+            if not events or not self.core.started or events.revision != expected:
+                raise HTTPException(409, "Xray revision changed")
+            if revision is None:
+                return events.hot
+            if not state or state.get("instance") != events.hot["instance"] or not revision.startswith(events.generation + "."):
+                raise HTTPException(409, "Xray instance or generation changed")
+            events.hot = {**events.hot, **{key: state[key] for key in ("routing","clients","outbounds")}}
+            events.revision = revision
+            return {"revision": revision}
+
+    def torrent_disconnect(self, session_id: UUID = Body(embed=True), generation: str = Body(embed=True),
+                           instance: str = Body(default="", embed=True), email: str = Body(default="", embed=True),
+                           inbound_tag: str = Body(default="", embed=True), deadline: float = Body(default=0, embed=True)):
+        with self._core_lock:
+            self.match_session_id(session_id)
+            events = self.core.events
+            if not events or not self.core.started or generation != events.generation:
+                raise HTTPException(409, "Configuration changed")
+            if not instance and not email and not inbound_tag:
+                if events.registry and events.registry.ready:
+                    if not events.read():
+                        raise HTTPException(503, "Access log not caught up")
+                    events.registry.pin()
+                return {"instance": events.hot["instance"]}
+            if instance != events.hot["instance"] or not time.time() < deadline <= time.time() + 30:
+                raise HTTPException(409, "Stale disconnect")
+            if not events.read():
+                raise HTTPException(503, "Access log not caught up")
+            if not events.registry:
+                return {"partial": True, "closed": 0, "remaining": 0}
+            try:
+                return events.registry.disconnect(self.core.process, inbound_tag, email, deadline)
+            except PermissionError:
+                logger.warning("Cannot disconnect TCP sockets, check NET_ADMIN")
+                return {"partial": True, "closed": 0, "remaining": 0}
+            except OSError as exc:
+                logger.exception("Could not verify Xray sockets")
+                raise HTTPException(503, "Socket check failed") from exc
+
+    def torrent_events(self, session_id: UUID = Body(embed=True), ack: list[UUID] = Body(default=[], embed=True)):
+        with self._core_lock:
+            self.match_session_id(session_id)
+            events = self.core.events
+            if not events or not self.core.started:
+                return {"events": [], "generation": None}
+            if ack:
+                events.ack(ack)
+            events.read()
+            if events.registry and events.registry.ready:
+                try:
+                    events.registry.pin()
+                except OSError:
+                    events.registry.stop()
+                    logger.exception("Could not bind Xray TCP sockets")
+            rows = events.batch(101)
+            if len(rows) > 100 and not ack:
+                logger.warning("Torrent event queue exceeds one batch")
+            return {"events": rows[:100], "backlog": len(rows) > 100,
+                    "generation": events.generation, "revision": events.revision}
+
     def base(self):
-        capabilities = {}
+        capabilities = {"torrent_events": 1, "torrent_hot": 1, "torrent_disconnect": 1}
         if self.pilot:
             capabilities["haproxy_pilot"] = 1
         if self.managed_routes:
