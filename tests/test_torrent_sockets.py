@@ -35,7 +35,9 @@ def test_shared_and_reused_port():
     reg.forget((443, "127.0.0.1", 1234))
     reg.observe(line(1234))
     assert (443, "127.0.0.1", 1234) not in reg.owners
-    assert ("nl", "1.alice") in reg.uncertain
+    assert (
+        reg.conflicts[(443, "127.0.0.1", 1234)][("nl", "1.alice")] == "recently_reused"
+    )
 
 
 @pytest.mark.skipif(
@@ -116,3 +118,62 @@ def test_never_destroy_unconfirmed_transport(monkeypatch, replacement):
             reg.disconnect(proc, "nl", "1.alice", 0)
     else:
         assert reg.disconnect(proc, "nl", "1.alice", time.time() + 1)["partial"]
+
+
+def test_closed_before_pin_is_not_partial(monkeypatch):
+    import torrent_sockets as tcp
+
+    reg = Registry(CONFIG)
+    reg.ready = True
+    reg.observe(line(1234))
+    monkeypatch.setattr(tcp, "established", lambda: [])
+    monkeypatch.setattr(tcp, "owned", lambda proc: set())
+    reg.pin()
+    assert reg.disconnect(None, "nl", "1.alice", time.time() + 1) == dict(
+        closed=0, remaining=0, partial=False
+    )
+    assert (443, "127.0.0.1", 1234) not in reg.owners
+
+
+def test_conflict_lasts_until_socket_closes_and_cannot_be_rebound(monkeypatch):
+    import torrent_sockets as tcp
+
+    reg = Registry(CONFIG)
+    reg.ready = True
+    key = (443, "127.0.0.1", 1234)
+    reg.observe(line(1234))
+    reg.observe(line(1234, email="2.bob"))
+    monkeypatch.setattr(tcp, "owned", lambda proc: set())
+    monkeypatch.setattr(tcp, "established", lambda: [SimpleNamespace(key=key)])
+    monkeypatch.setattr(tcp, "exchange", lambda *a: pytest.fail("shared socket"))
+
+    def check(user):
+        return reg.disconnect(None, "nl", user, time.time() + 1)
+
+    assert check("1.alice")["reasons"] == ["owner_conflict"]
+    later = time.monotonic() + tcp.WINDOW + 1
+    monkeypatch.setattr(time, "monotonic", lambda: later)
+    reg.observe(line(1234))
+    assert reg.owners[key] is None
+    assert check("2.bob")["partial"]
+    assert not check("3.carl")["partial"]
+    reg.forget(key)
+    assert not check("1.alice")["partial"]
+    assert not check("2.bob")["partial"]
+
+
+def test_bad_address_is_scoped_and_expires(monkeypatch):
+    import torrent_sockets as tcp
+
+    reg = Registry(CONFIG)
+    reg.ready = True
+    monkeypatch.setattr(tcp, "owned", lambda proc: set())
+    reg.observe(line(1234).replace("127.0.0.1", "999.0.0.1"))
+    reg.observe(line(1235).split(" email:")[0].replace("127.0.0.1", "999.0.0.1"))
+    assert not reg.disconnect(None, "de", "1.alice", time.time() + 1)["partial"]
+    assert reg.disconnect(None, "nl", "1.alice", time.time() + 1)["reasons"] == [
+        "invalid_record"
+    ]
+    later = time.monotonic() + tcp.WINDOW + 1
+    monkeypatch.setattr(time, "monotonic", lambda: later)
+    assert not reg.disconnect(None, "nl", "1.alice", time.time() + 1)["partial"]

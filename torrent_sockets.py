@@ -149,13 +149,14 @@ class Registry:
         self.ports = dict(bindings(config))
         self.owners = {}
         self.pinned = {}
-        self.uncertain = set()
+        self.conflicts = {}
+        self.conflict_count = 0
+        self.transient = OrderedDict()
         self.monitor = None
         self.recent = OrderedDict()
         self.lock = threading.RLock()
         self.done = threading.Event()
         self.since = datetime.now().timestamp()
-        self.degraded = False
         self.ready = False
 
     def start(self, proc):
@@ -209,11 +210,34 @@ class Registry:
             self.stop()
             raise
 
-    def _mark(self, owner):
-        if len(self.uncertain) >= LIMIT:
-            self.stop()
-        elif owner:
-            self.uncertain.add(owner)
+    def _conflict(self, key, owner, reason):
+        # A live ambiguous transport must never become eligible just because time passed.
+        if not owner:
+            return
+        affected = self.conflicts.setdefault(key, {})
+        if owner not in affected:
+            if self.conflict_count >= LIMIT:
+                self.stop()
+                return
+            self.conflict_count += 1
+            affected[owner] = reason
+
+    def _expire(self):
+        cutoff = time.monotonic() - WINDOW
+        while self.transient and next(iter(self.transient.values())) <= cutoff:
+            self.transient.popitem(last=False)
+        while self.recent and next(iter(self.recent.values()))[1] <= cutoff:
+            self.recent.popitem(last=False)
+
+    def _warn(self, owner, reason):
+        with self.lock:
+            self._expire()
+            entry = (owner, reason)
+            if len(self.transient) >= LIMIT and entry not in self.transient:
+                self.stop()
+                return
+            self.transient[entry] = time.monotonic()
+            self.transient.move_to_end(entry)
 
     def pin(self):
         """Bind each batch once. Never substitute a later occupant of this tuple."""
@@ -235,8 +259,11 @@ class Registry:
                 if self.owners.get(key) != value:
                     continue
                 items = matches[key]
-                if len(items) != 1:
-                    self._mark(value)
+                if not items:
+                    # A short request may already have finished before the polling interval.
+                    self.forget(key)
+                elif len(items) > 1:
+                    self._conflict(key, value, "ambiguous_transport")
                     self.owners[key] = None
                 else:
                     self.pinned.setdefault(key, items[0])
@@ -245,16 +272,14 @@ class Registry:
         with self.lock:
             self.owners.pop(key, None)
             self.pinned.pop(key, None)
-            self.recent[key] = time.time()
+            self.conflict_count -= len(self.conflicts.pop(key, {}))
+            self.recent[key] = (time.time(), time.monotonic())
             self.recent.move_to_end(key)
-            while (
-                self.recent and next(iter(self.recent.values())) < time.time() - WINDOW
-            ):
-                self.recent.popitem(last=False)
+            self._expire()
             if len(self.recent) > LIMIT:
                 self.since = datetime.now().timestamp()
                 self.recent.clear()
-                self.degraded = True
+                self._warn(None, "close_history_overflow")
 
     def observe(self, line):
         match = ACCESS.fullmatch(line)
@@ -263,40 +288,47 @@ class Registry:
         stamp, peer, port, tag, email = match.groups()
         if tag not in self.ports:
             return
+        owner = (tag, email) if email else None
         try:
             key = self.ports[tag], address(peer.strip("[]")), int(port)
             observed = datetime.fromisoformat(stamp.replace("/", "-")).timestamp()
         except ValueError:
-            self.degraded = True
+            self._warn((tag, email), "invalid_record")
             return
         with self.lock:
             now = time.time()
-            owner = (tag, email) if email else None
+            self._expire()
             if observed < self.since:
                 return
             if key in self.recent:
-                if observed > self.recent[key]:
-                    self._mark(owner)
+                if observed > self.recent[key][0]:
+                    self._conflict(key, owner, "recently_reused")
+                return
+            if key in self.conflicts:
+                self._conflict(key, owner, "owner_conflict")
                 return
             if not now - WINDOW <= observed <= now + 1:
-                self._mark(owner)
+                self._warn((tag, email), "timestamp_outside_window")
                 return
             if len(self.owners) >= LIMIT and key not in self.owners:
                 self.stop()
                 return
             previous = self.owners.setdefault(key, owner)
             if previous != owner:
-                self._mark(previous)
-                self._mark(owner)
+                self._conflict(key, previous, "owner_conflict")
+                self._conflict(key, owner, "owner_conflict")
                 self.owners[key] = None
 
     def disconnect(self, proc, tag, email, deadline):
-        if (
-            not self.ready
-            or tag not in self.ports
-            or not re.fullmatch(r"[1-9]\d*\.[^\s]+", email)
-        ):
-            return dict(closed=0, remaining=0, partial=True)
+        reasons = set()
+        if not self.ready:
+            reasons.add("monitor_unavailable")
+        if tag not in self.ports:
+            reasons.add("unsupported_inbound")
+        if not re.fullmatch(r"[1-9]\d*\.[^\s]+", email):
+            reasons.add("invalid_user")
+        if reasons:
+            return dict(closed=0, remaining=0, partial=True, reasons=sorted(reasons))
         owner = tag, email
         with self.lock:
             keys = {key for key, value in self.owners.items() if value == owner}
@@ -308,19 +340,22 @@ class Registry:
                     candidates[item.key].append(item)
         inodes = owned(proc)
         closed = 0
-        partial = False
         for key, items in candidates.items():
             item = items[0]
             if pinned[key] is None:
                 # A new request between probe and removal. Recheck on the next pass.
                 continue
-            if (
-                len(items) != 1
-                or pinned[key] != item
-                or item.inode not in inodes
-                or item.identity[40:] in (bytes(8), b"\xff" * 8)
-            ):
-                partial = True
+            if len(items) != 1:
+                reasons.add("ambiguous_transport")
+                continue
+            if pinned[key] != item:
+                reasons.add("transport_changed")
+                continue
+            if item.inode not in inodes:
+                reasons.add("foreign_inode")
+                continue
+            if item.identity[40:] in (bytes(8), b"\xff" * 8):
+                reasons.add("invalid_cookie")
                 continue
             with self.lock:
                 self._drain()
@@ -329,7 +364,7 @@ class Registry:
                     or self.owners.get(key) != owner
                     or self.pinned.get(key) != item
                 ):
-                    partial = True
+                    reasons.add("ownership_changed")
                     continue
                 if time.time() >= deadline or proc.poll() is not None:
                     raise TimeoutError("stale disconnect")
@@ -342,11 +377,19 @@ class Registry:
                     closed += 1
                 self.forget(key)
         remaining = sum(item.key in keys for item in established()) if candidates else 0
-        return dict(
-            closed=closed,
-            remaining=remaining,
-            partial=partial
-            or self.degraded
-            or owner in self.uncertain
-            or not self.ready,
-        )
+        with self.lock:
+            self._expire()
+            if not self.ready:
+                reasons.add("monitor_unavailable")
+            reasons.update(
+                reason
+                for who, reason in self.transient
+                if who is None or who == owner or who == (tag, None)
+            )
+            reasons.update(
+                group[owner] for group in self.conflicts.values() if owner in group
+            )
+        result = dict(closed=closed, remaining=remaining, partial=bool(reasons))
+        if reasons:
+            result["reasons"] = sorted(reasons)
+        return result

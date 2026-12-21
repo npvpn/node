@@ -229,7 +229,13 @@ def test_disconnect_requires_live_session_generation_process_and_log(
         raise PermissionError
 
     queue.registry.disconnect = denied
-    assert post().json() == {"partial": True, "closed": 0, "remaining": 0}
+    assert post().json() == {
+        "partial": True,
+        "closed": 0,
+        "remaining": 0,
+        "reasons": ["permission_denied"],
+    }
+    assert "partial=True reasons=permission_denied" in caplog.text
 
 
 def test_access_sources_track_ordinary_traffic_without_queueing_it(tmp_path):

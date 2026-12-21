@@ -176,21 +176,23 @@ class Service(object):
                 raise HTTPException(409, "Stale disconnect")
             if not events.read():
                 raise HTTPException(503, "Access log not caught up")
-            if not events.registry:
-                return {"partial": True, "closed": 0, "remaining": 0}
             try:
-                result = events.registry.disconnect(self.core.process, inbound_tag, email, deadline)
-                logger.info(
-                    "Torrent TCP user=%s inbound=%r closed=%s remaining=%s partial=%s",
-                    log_user(email), inbound_tag, result["closed"], result["remaining"], result["partial"],
-                )
-                return result
+                if events.registry:
+                    result = events.registry.disconnect(self.core.process, inbound_tag, email, deadline)
+                else:
+                    result = dict(partial=True, closed=0, remaining=0, reasons=["monitor_unavailable"])
             except PermissionError:
                 logger.warning("Cannot disconnect TCP sockets, check NET_ADMIN")
-                return {"partial": True, "closed": 0, "remaining": 0}
+                result = dict(partial=True, closed=0, remaining=0, reasons=["permission_denied"])
             except OSError as exc:
                 logger.exception("Could not verify Xray sockets")
                 raise HTTPException(503, "Socket check failed") from exc
+            logger.info(
+                "Torrent TCP user=%s inbound=%r closed=%s remaining=%s partial=%s reasons=%s",
+                log_user(email), inbound_tag, result["closed"], result["remaining"], result["partial"],
+                ",".join(result.get("reasons", [])) or "-",
+            )
+            return result
 
     def torrent_events(self, session_id: UUID = Body(embed=True), ack: list[UUID] = Body(default=[], embed=True)):
         with self._core_lock:
