@@ -10,8 +10,13 @@ from pathlib import Path
 from threading import RLock
 from uuid import uuid4
 
+from logger import logger
+from torrent_access import ROUTE_START, log_user
+
 LINE = re.compile(
-    r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?) from \S+ accepted \S+ \[([^\[\]\s]+) (?:->|>>) (TORRENT|BOTNET)\](?: email: (\S+))?$"
+    r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?) from \S+ accepted \S+ "
+    + ROUTE_START
+    + r"(TORRENT|BOTNET)\](?: email: (\S+))?$"
 )
 
 
@@ -68,6 +73,14 @@ class EventQueue:
         )
         db.execute(
             "INSERT INTO events VALUES(?,?)", (event["event_id"], json.dumps(event))
+        )
+
+        logger.info(
+            "Torrent detected event=%s user=%s inbound=%r reason=%s",
+            event["event_id"],
+            log_user(email),
+            tag,
+            reason,
         )
 
     def stdout(self, line):
@@ -131,8 +144,15 @@ class EventQueue:
             ]
 
     def ack(self, ids):
+        removed = []
         with self.transaction() as db:
-            db.executemany("DELETE FROM events WHERE id=?", [(str(i),) for i in ids])
+            for event_id in ids:
+                if db.execute(
+                    "DELETE FROM events WHERE id=?", (str(event_id),)
+                ).rowcount:
+                    removed.append(event_id)
+        for event_id in removed:
+            logger.info("Torrent acknowledged event=%s", event_id)
 
 
 def hot_state(config):

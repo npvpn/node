@@ -14,9 +14,14 @@ from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime
 from typing import NamedTuple
 
+from torrent_access import ROUTE_START, TAG
+
 LOG = logging.getLogger(__name__)
 ACCESS = re.compile(
-    r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(?:\.\d{1,6})?) from (?:tcp:)?(\[?[\da-fA-F.:]+\]?):(\d+) accepted \S+ \[([^\s\[\]]+) (?:->|>>) [^\s\[\]]+\](?: email: (\S+))?$"
+    r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(?:\.\d{1,6})?) from (?:tcp:)?(\[?[\da-fA-F.:]+\]?):(\d+) accepted \S+ "
+    + ROUTE_START
+    + TAG
+    + r"\](?: email: (\S+))?$"
 )
 LIMIT = 100000
 WINDOW = 60

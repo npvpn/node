@@ -169,7 +169,7 @@ def test_hot_state_preserves_only_cascade_identifiers():
 
 
 def test_disconnect_requires_live_session_generation_process_and_log(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ):
     import time
     from types import SimpleNamespace
@@ -220,6 +220,10 @@ def test_disconnect_requires_live_session_generation_process_and_log(
     assert not calls
     monkeypatch.setattr(queue, "read", lambda: True)
     assert post().json()["closed"] == 1 and calls[0][:3] == ("process", "nl", "1.alice")
+    assert (
+        "Torrent TCP user=1 inbound='nl' closed=1 remaining=0 partial=False"
+        in caplog.text
+    )
 
     def denied(*args):
         raise PermissionError
@@ -247,3 +251,93 @@ def test_access_sources_track_ordinary_traffic_without_queueing_it(tmp_path):
             queue.stdout(line)
         assert tracker.owners == {(443, "127.0.0.1", 1234): ("entry", "1.user")}
         assert not queue.batch()
+
+
+def test_spaced_route_tags_preserve_owner_and_exact_reason(tmp_path):
+    from datetime import datetime
+    from torrent_sockets import Registry
+
+    tag = "VLESS TCP REALITY 2"
+    for source in ("/dev/stdout", str(tmp_path / "access.log")):
+        queue = EventQueue(
+            tmp_path / ("stdout.db" if source == "/dev/stdout" else "file.db")
+        )
+        queue.follow(source, "current")
+        tracker = queue.registry = Registry(
+            {"inbounds": [{"tag": tag, "protocol": "vless", "port": 443}]}
+        )
+        tracker.ready = True
+        stamp = datetime.now().strftime("%Y/%m/%d %H:%M:%S.%f")
+        lines = [
+            f"{stamp} from 192.0.2.1:{port} accepted tcp:example.org:443 [{tag} {route}] email: 98.test"
+            for port, route in enumerate(
+                (
+                    ">> DIRECT",
+                    "-> TORRENT",
+                    ">> BOTNET",
+                    "-> OTHER TORRENT",
+                    "-> OTHER -> TORRENT",
+                ),
+                5000,
+            )
+        ]
+        if queue.log:
+            queue.log.write_text("\n".join(lines) + "\n")
+            assert queue.read()
+        else:
+            for line in lines:
+                queue.stdout(line)
+        assert [
+            (row["inbound_tag"], row["outbound_tag"], row["email"])
+            for row in queue.batch()
+        ] == [(tag, "TORRENT", "98.test"), (tag, "BOTNET", "98.test")]
+        assert tracker.owners == {
+            (443, "192.0.2.1", port): (tag, "98.test") for port in range(5000, 5004)
+        }
+
+
+def test_delivery_logs_correlate_only_committed_ack(tmp_path, monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    import xray
+
+    monkeypatch.setattr(xray.XRayCore, "get_version", lambda self: "test")
+    import rest_service
+    from fastapi.testclient import TestClient
+
+    queue = EventQueue(tmp_path / "events")
+    queue.follow("/dev/stdout", "one")
+    queue.revision = "loaded"
+    session = uuid4()
+    service = rest_service.service
+    monkeypatch.setattr(service, "session_id", session)
+    monkeypatch.setattr(service, "core", SimpleNamespace(events=queue, started=True))
+    client = TestClient(rest_service.app)
+    caplog.set_level(logging.INFO, logger="logger")
+
+    def poll(ack):
+        return client.post(
+            "/torrent-events", json={"session_id": str(session), "ack": ack}
+        ).json()
+
+    assert poll([])["events"] == []
+    assert "Torrent" not in caplog.text
+    queue.stdout(
+        "2026/12/14 11:22:33 from 192.0.2.1:42 accepted tcp:example.org:443 [VLESS TCP REALITY 2 -> TORRENT] email: 98.private"
+    )
+    event = poll([])["events"][0]["event_id"]
+    assert (
+        f"Torrent detected event={event} user=98 inbound='VLESS TCP REALITY 2' reason=TORRENT"
+        in caplog.text
+    )
+    assert "Torrent delivery count=1" in caplog.text
+    assert "Torrent acknowledged" not in caplog.text
+    poll([event])
+    poll([event])
+    assert caplog.text.count(f"Torrent acknowledged event={event}") == 1
+    assert all(
+        value not in caplog.text
+        for value in ("192.0.2.1", "example.org", "98.private", str(session))
+    )

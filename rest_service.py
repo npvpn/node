@@ -20,6 +20,7 @@ from haproxy_runtime import Command, Model, IP, Port
 from managed_routes import ManagedCommand, ManagedRoutes, RouteID, attest_inbound
 from pydantic import model_validator
 from logger import logger
+from torrent_access import log_user
 from xray import XRayConfig, XRayCore
 
 @asynccontextmanager
@@ -178,7 +179,12 @@ class Service(object):
             if not events.registry:
                 return {"partial": True, "closed": 0, "remaining": 0}
             try:
-                return events.registry.disconnect(self.core.process, inbound_tag, email, deadline)
+                result = events.registry.disconnect(self.core.process, inbound_tag, email, deadline)
+                logger.info(
+                    "Torrent TCP user=%s inbound=%r closed=%s remaining=%s partial=%s",
+                    log_user(email), inbound_tag, result["closed"], result["remaining"], result["partial"],
+                )
+                return result
             except PermissionError:
                 logger.warning("Cannot disconnect TCP sockets, check NET_ADMIN")
                 return {"partial": True, "closed": 0, "remaining": 0}
@@ -202,6 +208,8 @@ class Service(object):
                     events.registry.stop()
                     logger.exception("Could not bind Xray TCP sockets")
             rows = events.batch(101)
+            if rows and not ack:
+                logger.info("Torrent delivery count=%s backlog=%s", min(len(rows), 100), len(rows) > 100)
             if len(rows) > 100 and not ack:
                 logger.warning("Torrent event queue exceeds one batch")
             return {"events": rows[:100], "backlog": len(rows) > 100,
