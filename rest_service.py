@@ -194,7 +194,12 @@ class Service(object):
             )
             return result
 
-    def torrent_events(self, session_id: UUID = Body(embed=True), ack: list[UUID] = Body(default=[], embed=True)):
+    def torrent_events(
+        self,
+        session_id: UUID = Body(embed=True),
+        ack: list[UUID] = Body(default=[], embed=True),
+        ack_only: bool = Body(default=False, embed=True),
+    ):
         with self._core_lock:
             self.match_session_id(session_id)
             events = self.core.events
@@ -202,6 +207,8 @@ class Service(object):
                 return {"events": [], "generation": None}
             if ack:
                 events.ack(ack)
+                if ack_only:
+                    return {"events": [], "generation": events.generation, "revision": events.revision}
             events.read()
             if events.registry and events.registry.ready:
                 try:
@@ -209,13 +216,27 @@ class Service(object):
                 except OSError:
                     events.registry.stop()
                     logger.exception("Could not bind Xray TCP sockets")
-            rows = events.batch(101)
-            if rows and not ack:
-                logger.info("Torrent delivery count=%s backlog=%s", min(len(rows), 100), len(rows) > 100)
-            if len(rows) > 100 and not ack:
-                logger.warning("Torrent event queue exceeds one batch")
-            return {"events": rows[:100], "backlog": len(rows) > 100,
-                    "generation": events.generation, "revision": events.revision}
+            batch, backlog = events.delivery()
+            if batch and not ack:
+                summary = "identity=batch"
+                for event in batch:
+                    email = event.get("email") or ""
+                    identity = "identity=cascade" if email.startswith("cascade-") else f"user={log_user(email)}"
+                    if len(batch) == 1:
+                        summary = f"{identity} inbound={event['inbound_tag']!r} reason={event['outbound_tag']}"
+                    logger.debug(
+                        "Torrent detected event=%s %s inbound=%r reason=%s detections=%s",
+                        event["event_id"], identity, event["inbound_tag"], event["outbound_tag"],
+                        event.get("detections", 1),
+                    )
+                logger.info(
+                    "Torrent delivery events=%s detections=%s backlog=%s %s",
+                    len(batch), sum(e.get("detections", 1) for e in batch), backlog, summary,
+                )
+            return {
+                "events": batch, "backlog": backlog,
+                "generation": events.generation, "revision": events.revision,
+            }
 
     def base(self):
         capabilities = {"torrent_events": 1, "torrent_hot": 1, "torrent_disconnect": 1}

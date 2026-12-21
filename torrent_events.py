@@ -11,7 +11,9 @@ from threading import RLock
 from uuid import uuid4
 
 from logger import logger
-from torrent_access import ROUTE_START, log_user
+from torrent_access import ROUTE_START
+
+BURST_SECONDS = 10
 
 LINE = re.compile(
     r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?) from \S+ accepted \S+ "
@@ -33,6 +35,12 @@ class EventQueue:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS events(id TEXT UNIQUE, payload TEXT)"
             )
+            # Keep events compatible with older images using INSERT INTO events VALUES(?,?).
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS open_bursts(key TEXT PRIMARY KEY, event_id TEXT UNIQUE)"
+            )
+            # Another process/version may have delivered the saved rows before restart.
+            db.execute("DELETE FROM open_bursts")
             db.execute(
                 "CREATE TABLE IF NOT EXISTS cursor(id INTEGER PRIMARY KEY, generation TEXT, inode INTEGER, pos INTEGER)"
             )
@@ -60,28 +68,50 @@ class EventQueue:
             "REPLACE INTO cursor VALUES(1,?,?,?)", (self.generation, inode, offset)
         )
 
-    def insert(self, db, match):
+    def _collect(self, db, pending, match):
         stamp, tag, reason, email = match.groups()
         observed = datetime.fromisoformat(stamp.replace("/", "-")).timestamp()
-        event = dict(
+        key = json.dumps([self.generation, tag, reason, email])
+        if key not in pending:
+            row = db.execute(
+                "SELECT payload FROM open_bursts JOIN events ON events.id=open_bursts.event_id WHERE key=?",
+                (key,),
+            ).fetchone()
+            if row:
+                pending[key] = json.loads(row[0])
+        event = pending.get(key)
+        if event:
+            if event["last_at"] <= observed < event["observed_at"] + BURST_SECONDS:
+                event["last_at"] = observed
+                event["detections"] += 1
+                return
+            self._flush(db, event)
+        pending[key] = dict(
             event_id=str(uuid4()),
             generation=self.generation,
             observed_at=observed,
+            last_at=observed,
+            detections=1,
             inbound_tag=tag,
             outbound_tag=reason,
             email=email,
         )
-        db.execute(
-            "INSERT INTO events VALUES(?,?)", (event["event_id"], json.dumps(event))
-        )
 
-        logger.info(
-            "Torrent detected event=%s user=%s inbound=%r reason=%s",
-            event["event_id"],
-            log_user(email),
-            tag,
-            reason,
+        # Reserve FIFO position immediately, including when another key rolls over.
+        event = pending[key]
+        db.execute(
+            "INSERT INTO events(id,payload) VALUES(?,?)",
+            (event["event_id"], json.dumps(event)),
         )
+        db.execute("REPLACE INTO open_bursts VALUES(?,?)", (key, event["event_id"]))
+
+    @staticmethod
+    def _flush(db, event):
+        if event["detections"] > 1:
+            db.execute(
+                "UPDATE events SET payload=? WHERE id=?",
+                (json.dumps(event), event["event_id"]),
+            )
 
     def stdout(self, line):
         if self.log or not self.generation:
@@ -91,7 +121,10 @@ class EventQueue:
         match = LINE.search(line)
         if match:
             with self.transaction() as db:
-                self.insert(db, match)
+                pending = {}
+                self._collect(db, pending, match)
+                for event in pending.values():
+                    self._flush(db, event)
 
     def _drain(self, db, stream, rotated):
         stat = os.fstat(stream.fileno())
@@ -99,6 +132,7 @@ class EventQueue:
         start = (
             row[1] if row and row[0] == stat.st_ino and row[1] <= stat.st_size else 0
         )
+        pending = {}
         stream.seek(start)
         while stream.tell() - start < 33554432:
             line = stream.readline()
@@ -111,7 +145,9 @@ class EventQueue:
             if b"TORRENT]" in line or b"BOTNET]" in line:
                 match = LINE.search(line.decode(errors="replace").strip())
                 if match:
-                    self.insert(db, match)
+                    self._collect(db, pending, match)
+        for event in pending.values():
+            self._flush(db, event)
         if not row or row != (stat.st_ino, stream.tell()):
             self.save(db, stat.st_ino, stream.tell())
         return stream.tell() >= stat.st_size
@@ -135,13 +171,25 @@ class EventQueue:
                 return self._drain(db, self.stream, False)
 
     def batch(self, limit=100):
+        return self.delivery(limit)[0]
+
+    def delivery(self, limit=100):
         with self.transaction() as db:
-            return [
+            rows = [
                 json.loads(row[0])
                 for row in db.execute(
-                    "SELECT payload FROM events ORDER BY rowid LIMIT ?", (limit,)
+                    "SELECT payload FROM events ORDER BY rowid LIMIT ?", (limit + 1,)
                 )
             ]
+
+            # Once offered, a UUID and its payload are immutable even if ACK is lost.
+            batch = rows[:limit]
+            if batch:
+                db.executemany(
+                    "DELETE FROM open_bursts WHERE event_id=?",
+                    ((e["event_id"],) for e in batch),
+                )
+            return batch, len(rows) > limit
 
     def ack(self, ids):
         removed = []
@@ -150,9 +198,12 @@ class EventQueue:
                 if db.execute(
                     "DELETE FROM events WHERE id=?", (str(event_id),)
                 ).rowcount:
+                    db.execute(
+                        "DELETE FROM open_bursts WHERE event_id=?", (str(event_id),)
+                    )
                     removed.append(event_id)
         for event_id in removed:
-            logger.info("Torrent acknowledged event=%s", event_id)
+            logger.debug("Torrent acknowledged event=%s", event_id)
 
 
 def hot_state(config):

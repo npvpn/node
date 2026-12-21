@@ -68,9 +68,9 @@ def test_rest_session_protects_queue_and_reports_backlog(tmp_path, monkeypatch):
     queue = EventQueue(tmp_path / "events")
     queue.follow("/dev/stdout", "one")
     queue.revision = "loaded"
-    for _ in range(101):
+    for uid in range(101):
         queue.stdout(
-            "2026/12/14 11:22:33 from 10.1.1.1:42 accepted tcp:a:443 [in -> TORRENT] email: 1.a"
+            f"2026/12/14 11:22:33 from 10.1.1.1:42 accepted tcp:a:443 [in -> TORRENT] email: {uid}.a"
         )
     active = uuid4()
     service = rest_service.service
@@ -314,14 +314,16 @@ def test_delivery_logs_correlate_only_committed_ack(tmp_path, monkeypatch, caplo
     from fastapi.testclient import TestClient
 
     queue = EventQueue(tmp_path / "events")
-    queue.follow("/dev/stdout", "one")
+    log = tmp_path / "access"
+    log.touch()
+    queue.follow(log, "one")
     queue.revision = "loaded"
     session = uuid4()
     service = rest_service.service
     monkeypatch.setattr(service, "session_id", session)
     monkeypatch.setattr(service, "core", SimpleNamespace(events=queue, started=True))
     client = TestClient(rest_service.app)
-    caplog.set_level(logging.INFO, logger="logger")
+    caplog.set_level(logging.DEBUG, logger="logger")
 
     def poll(ack):
         return client.post(
@@ -330,20 +332,116 @@ def test_delivery_logs_correlate_only_committed_ack(tmp_path, monkeypatch, caplo
 
     assert poll([])["events"] == []
     assert "Torrent" not in caplog.text
-    queue.stdout(
-        "2026/12/14 11:22:33 from 192.0.2.1:42 accepted tcp:example.org:443 [VLESS TCP REALITY 2 -> TORRENT] email: 98.private"
-    )
+    line = "2026/12/14 11:22:33 from 192.0.2.1:42 accepted tcp:example.org:443 [VLESS TCP REALITY 2 -> TORRENT] email: 98.private"
+    log.write_text((line + "\n") * 217)
     event = poll([])["events"][0]["event_id"]
     assert (
         f"Torrent detected event={event} user=98 inbound='VLESS TCP REALITY 2' reason=TORRENT"
         in caplog.text
     )
-    assert "Torrent delivery count=1" in caplog.text
+    assert "Torrent delivery events=1 detections=217" in caplog.text
     assert "Torrent acknowledged" not in caplog.text
     poll([event])
     poll([event])
     assert caplog.text.count(f"Torrent acknowledged event={event}") == 1
+    info = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "logger" and r.levelno >= logging.INFO
+    ]
+    assert info == [
+        "Torrent delivery events=1 detections=217 backlog=False user=98 inbound='VLESS TCP REALITY 2' reason=TORRENT"
+    ]
+    with log.open("a") as out:
+        out.write(line.replace("98.private", "cascade-private") + "\n")
+    payload = {"session_id": str(session), "ack": [event], "ack_only": True}
+    assert client.post("/torrent-events", json=payload).json()["events"] == []
+    with log.open("a") as out:
+        out.write(line.replace("98.private", "cascade-private") + "\n")
+    assert poll([])["events"][0]["detections"] == 2
+    assert "identity=cascade" in caplog.text and "cascade-private" not in caplog.text
     assert all(
         value not in caplog.text
         for value in ("192.0.2.1", "example.org", "98.private", str(session))
     )
+
+
+def test_burst_is_one_durable_event_and_ack_does_not_eat_new_hits(tmp_path):
+    """Пакет не меняется между отправкой и ACK даже после рестарта."""
+    log = tmp_path / "access"
+    log.touch()
+    queue = EventQueue(tmp_path / "events")
+    queue.follow(log, "one")
+    line = "2026/12/14 11:22:33.{:06d} from 10.1.1.1:42 accepted tcp:a:443 [in -> TORRENT] email: 1.a\n"
+    log.write_text("".join(line.format(i * 1000) for i in range(217)))
+    queue.read()
+    (first,) = queue.batch()
+    assert first["detections"] == 217
+    assert round(first["last_at"] - first["observed_at"], 3) == 0.216
+    queue = EventQueue(tmp_path / "events")
+    queue.follow(log, "one")
+    with log.open("a") as out:
+        out.write(line.format(300000))
+    queue.read()
+    assert queue.batch(1) == [first]
+    queue.ack([first["event_id"]])
+    (second,) = queue.batch()
+    assert second["event_id"] != first["event_id"] and second["detections"] == 1
+
+
+def test_stdout_groups_only_same_scope_and_window(tmp_path):
+    queue = EventQueue(tmp_path / "events")
+    queue.follow("/dev/stdout", "one")
+    line = "2026/12/14 11:22:33 from 10.1.1.1:42 accepted tcp:a:443 [in -> TORRENT] email: cascade-secret"
+    for hit in (
+        line,
+        line,
+        line.replace("secret", "other"),
+        line.replace("[in", "[out"),
+        line.replace("TORRENT", "BOTNET"),
+        line.replace(":33 ", ":45 "),
+    ):
+        queue.stdout(hit)
+    queue.follow("/dev/stdout", "two")
+    queue.stdout(line)
+    assert [r["detections"] for r in queue.batch()] == [2, 1, 1, 1, 1, 1]
+
+
+def test_file_bursts_keep_first_reason_in_fifo_order(tmp_path):
+    queue = EventQueue(tmp_path / "events")
+    log = tmp_path / "access"
+    log.touch()
+    queue.follow(log, "one")
+    line = "2026/12/14 11:22:{} from 10.1.1.1:42 accepted tcp:a:443 [in -> {}] email: 1.a\n"
+    log.write_text(
+        line.format(10, "BOTNET")
+        + line.format(11, "TORRENT")
+        + line.format(21, "TORRENT")
+    )
+    queue.read()
+    assert [r["outbound_tag"] for r in queue.batch()] == [
+        "BOTNET",
+        "TORRENT",
+        "TORRENT",
+    ]
+
+
+def test_queue_accepts_old_writer_on_rollback(tmp_path):
+    import json
+    import sqlite3
+
+    path = tmp_path / "events"
+    queue = EventQueue(path)
+    queue.follow("/dev/stdout", "one")
+    line = "2026/12/14 11:22:33 from 10.1.1.1:42 accepted tcp:a:443 [in -> TORRENT] email: 1.a"
+    queue.stdout(line)
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM events")
+        db.execute(
+            "INSERT INTO events VALUES(?,?)", ("old", json.dumps({"event_id": "old"}))
+        )
+    queue = EventQueue(path)
+    queue.follow("/dev/stdout", "one")
+    queue.stdout(line)
+    old, new = queue.batch()
+    assert old == {"event_id": "old"} and new["detections"] == 1
