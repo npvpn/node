@@ -28,6 +28,8 @@ class EventQueue:
         self.lock = RLock()
         self.generation = None
         self.log = None
+        self.disabled = False
+        self.paused = False
         self.registry = None
         self.stream = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -53,15 +55,40 @@ class EventQueue:
     def follow(self, path, generation):
         with self.transaction() as db:
             self.generation = generation
+            self.disabled = path == "none"
+            if self.stream:
+                self.stream.close()
+                self.stream = None
             self.log = (
                 Path(path) if path and path not in ("/dev/stdout", "none") else None
             )
-            if self.log and self.log.exists():
-                self.stream = self.log.open("rb")
+            if self.log:
+                try:
+                    self.stream = self.log.open("rb")
+                except OSError:
+                    # Report the failure on polling and retry without restarting Xray.
+                    return
                 stat = os.fstat(self.stream.fileno())
                 row = db.execute("SELECT generation FROM cursor").fetchone()
                 if row != (generation,):
                     self.save(db, stat.st_ino, stat.st_size)
+
+    def set_collecting(self, enabled):
+        with self.lock:
+            if enabled == (not self.paused):
+                return
+            if enabled:
+                self.follow(
+                    self.log or ("none" if self.disabled else "/dev/stdout"),
+                    self.generation,
+                )
+            else:
+                # A future process may reuse the same topology generation.
+                # Start it at EOF, preserving any batches still awaiting ACK.
+                with self.transaction() as db:
+                    db.execute("DELETE FROM cursor")
+                    db.execute("DELETE FROM open_bursts")
+            self.paused = not enabled
 
     def save(self, db, inode, offset):
         db.execute(
@@ -114,13 +141,15 @@ class EventQueue:
             )
 
     def stdout(self, line):
-        if self.log or not self.generation:
+        if self.disabled or self.paused or self.log or not self.generation:
             return
         if self.registry and self.registry.ready:
             self.registry.observe(line)
         match = LINE.search(line)
         if match:
             with self.transaction() as db:
+                if self.paused:
+                    return
                 pending = {}
                 self._collect(db, pending, match)
                 for event in pending.values():
@@ -153,8 +182,24 @@ class EventQueue:
         return stream.tell() >= stat.st_size
 
     def read(self):
-        if not self.log or not self.log.exists():
-            return not self.log
+        return self.source_status() == "ready"
+
+    def source_status(self):
+        with self.lock:
+            if self.paused:
+                return "paused"
+            if self.disabled:
+                return "disabled"
+            if not self.log:
+                return "ready"
+            try:
+                return "ready" if self._read_file() else "lagging"
+            except FileNotFoundError:
+                return "missing"
+            except OSError:
+                return "error"
+
+    def _read_file(self):
         with self.lock:
             if (
                 self.stream

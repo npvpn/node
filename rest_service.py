@@ -199,6 +199,7 @@ class Service(object):
         session_id: UUID = Body(embed=True),
         ack: list[UUID] = Body(default=[], embed=True),
         ack_only: bool = Body(default=False, embed=True),
+        collect: bool | None = Body(default=None, embed=True),
     ):
         with self._core_lock:
             self.match_session_id(session_id)
@@ -209,7 +210,9 @@ class Service(object):
                 events.ack(ack)
                 if ack_only:
                     return {"events": [], "generation": events.generation, "revision": events.revision}
-            events.read()
+            if collect is not None:
+                events.set_collecting(collect)
+            source = events.source_status()
             if events.registry and events.registry.ready:
                 try:
                     events.registry.pin()
@@ -234,12 +237,12 @@ class Service(object):
                     len(batch), sum(e.get("detections", 1) for e in batch), backlog, summary,
                 )
             return {
-                "events": batch, "backlog": backlog,
+                "events": batch, "backlog": backlog, "source_status": source,
                 "generation": events.generation, "revision": events.revision,
             }
 
     def base(self):
-        capabilities = {"torrent_events": 1, "torrent_hot": 1, "torrent_disconnect": 1}
+        capabilities = {"torrent_control": 1, "torrent_events": 1, "torrent_hot": 1, "torrent_disconnect": 1}
         if self.pilot:
             capabilities["haproxy_pilot"] = 1
         if self.managed_routes:

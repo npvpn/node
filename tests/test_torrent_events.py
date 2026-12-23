@@ -445,3 +445,59 @@ def test_queue_accepts_old_writer_on_rollback(tmp_path):
     queue.stdout(line)
     old, new = queue.batch()
     assert old == {"event_id": "old"} and new["detections"] == 1
+
+
+def test_source_recovery_and_pause_keep_unacked_events(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    import xray
+
+    monkeypatch.setattr(xray.XRayCore, "get_version", lambda self: "test")
+    import rest_service
+    from fastapi.testclient import TestClient
+
+    queue = EventQueue(tmp_path / "events")
+    log = tmp_path / "access"
+    queue.follow(log, "one")
+    queue.revision = "loaded"
+    session = uuid4()
+    service = rest_service.service
+    monkeypatch.setattr(service, "session_id", session)
+    monkeypatch.setattr(service, "core", SimpleNamespace(events=queue, started=True))
+    client = TestClient(rest_service.app)
+
+    def poll(**kwargs):
+        return client.post(
+            "/torrent-events", json=dict(session_id=str(session), **kwargs)
+        ).json()
+
+    line = "2026/12/14 11:22:33 from 10.1.1.1:42 accepted tcp:a:443 [in -> TORRENT] email: {}.a\n"
+    assert poll()["source_status"] == "missing"
+    log.write_text(line.format(1))
+    first = poll()
+    assert first["source_status"] == "ready"
+    log.unlink()
+    assert poll()["source_status"] == "missing"
+    log.touch()
+    assert poll()["source_status"] == "ready"
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "_drain", lambda *_: False)
+        assert poll()["source_status"] == "lagging"
+    assert poll(collect=False)["source_status"] == "paused"
+    log.write_text("".join(line.format(i) for i in range(500)))
+    assert poll()["events"] == first["events"]
+    assert poll(ack=[first["events"][0]["event_id"]], collect=True)["events"] == []
+    with log.open("a") as out:
+        out.write(line.format(999))
+    assert [row["email"] for row in poll()["events"]] == ["999.a"]
+    queue.follow("none", "two")
+    assert poll()["source_status"] == "disabled"
+    queue.follow("/dev/stdout", "three")
+    poll(collect=False)
+    for i in range(500):
+        queue.stdout(line.format(i))
+    assert len(poll()["events"]) == 1
+    poll(collect=True)
+    queue.stdout(line.format(1000))
+    assert [row["email"] for row in poll()["events"]] == ["999.a", "1000.a"]
