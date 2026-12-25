@@ -24,6 +24,7 @@ LINE = re.compile(
 
 class EventQueue:
     def __init__(self, path):
+        self.sync_token = str(uuid4())
         self.path = Path(path)
         self.lock = RLock()
         self.generation = None
@@ -256,17 +257,17 @@ def hot_state(config):
     return {
         "instance": str(uuid4()),
         "routing": config["routing"],
-        "outbounds": [
+        "outbounds": sorted(
             o["tag"]
             for o in config.get("outbounds", [])
             if o.get("tag", "").startswith("CASCADE_OUT_p_")
-        ],
-        "clients": [
+        ),
+        "clients": sorted(
             [ib["tag"], c["email"]]
             for ib in config["inbounds"]
             for c in (ib.get("settings") or {}).get("clients", [])
             if (c.get("email") or "").startswith("cascade-")
-        ],
+        ),
         "flows": {
             ib["tag"]: ""
             if (ib.get("streamSettings") or {}).get("network") in ("xhttp", "splithttp")
@@ -275,3 +276,30 @@ def hot_state(config):
             if ib.get("protocol") == "vless" and ib.get("tag")
         },
     }
+
+
+def patch_hot(state, patch):
+    """Apply ordered list splices without mutating a published snapshot."""
+    result = {**state, "routing": dict(state["routing"])}
+    for key, change in patch.items():
+        if key not in ("clients", "outbounds", "rules", "balancers"):
+            raise ValueError("Unknown field")
+        parent = result["routing"] if key in ("rules", "balancers") else result
+        old = parent.get(key, [])
+        if not isinstance(change, list) or len(change) != 3:
+            raise ValueError("Invalid splice")
+        start, stop, items = change
+        if (type(start) is not int or type(stop) is not int
+                or not 0 <= start <= stop <= len(old) or not isinstance(items, list)):
+            raise ValueError("Invalid range")
+        if key == "clients":
+            if not all(isinstance(pair, list) and len(pair) == 2 and
+                       all(isinstance(v, str) for v in pair) and pair[1].startswith("cascade-") for pair in items):
+                raise ValueError("Invalid client")
+        elif key == "outbounds":
+            if not all(isinstance(tag, str) and tag.startswith("CASCADE_OUT_p_") for tag in items):
+                raise ValueError("Invalid outbound")
+        elif not all(isinstance(item, dict) for item in items):
+            raise ValueError("Invalid routing")
+        parent[key] = old[:start] + items + old[stop:]
+    return result

@@ -125,6 +125,7 @@ def test_hot_commit_requires_current_process_and_revision(tmp_path, monkeypatch)
 
     assert post(session_id=str(uuid4())).status_code == 403
     state = post().json()
+    token = state.pop("sync_token")
     assert state == queue.hot
     assert post(state=state, revision="old.two").status_code == 409
     assert (
@@ -134,6 +135,17 @@ def test_hot_commit_requires_current_process_and_revision(tmp_path, monkeypatch)
     assert post(state=state, revision="gen.two").status_code == 200
     assert post().status_code == 409
     assert queue.revision == "gen.two"
+    payload["expected"] = "gen.two"
+    fresh = post(known_token=token).json()
+    assert fresh["sync_token"] != token
+    patch = {"clients": [0, 0, [["a", "cascade-test"]]]}
+    assert post(revision="gen.three", known_token=token, patch=patch).status_code == 409
+    token = fresh["sync_token"]
+    assert post(known_token=token).json() == {"unchanged": True, "sync_token": token}
+    assert post(revision="gen.three", known_token=token, patch={**patch, "rules": [0, 1, []]}).status_code == 422
+    assert queue.hot["clients"] == [] and queue.revision == "gen.two"
+    result = post(revision="gen.three", known_token=token, patch=patch).json()
+    assert result["sync_token"] != token and queue.hot["clients"] == [["a", "cascade-test"]]
 
 
 def test_hot_state_preserves_only_cascade_identifiers():
