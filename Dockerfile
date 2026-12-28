@@ -11,7 +11,11 @@ WORKDIR /code
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential curl unzip gcc python3-dev libpq-dev \
-    && curl -L https://github.com/Gozargah/Marzban-scripts/raw/master/install_latest_xray.sh | bash -s -- "$XRAY_VERSION" \
+    && curl -fsSL --retry 4 --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/Gozargah/Marzban-scripts/master/install_latest_xray.sh -o /tmp/install-xray.sh \
+    && bash /tmp/install-xray.sh "$XRAY_VERSION" \
+    && test "$(xray version | awk 'NR==1 {print $2}')" = "26.10.21" \
+    && test -s /usr/local/share/xray/geoip.dat \
+    && test -s /usr/local/share/xray/geosite.dat \
     && rm -rf /var/lib/apt/lists/*
 
 COPY ./requirements.txt /code/
