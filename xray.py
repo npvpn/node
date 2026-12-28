@@ -3,6 +3,7 @@ from torrent_sockets import Registry
 from torrent_events import EventQueue, hot_state
 import hashlib
 import json
+import os
 import re
 import subprocess
 import threading
@@ -159,6 +160,10 @@ class XRayCore:
         self._env = {
             "XRAY_LOCATION_ASSET": assets_path
         }
+
+        # Access log timestamps have no UTC offset. Match the reader's local time.
+        if "TZ" in os.environ:
+            self._env["TZ"] = os.environ["TZ"]
 
         atexit.register(lambda: self.stop() if self.started else None)
 

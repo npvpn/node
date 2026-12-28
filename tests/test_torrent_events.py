@@ -501,3 +501,43 @@ def test_source_recovery_and_pause_keep_unacked_events(tmp_path, monkeypatch):
     poll(collect=True)
     queue.stdout(line.format(1000))
     assert [row["email"] for row in poll()["events"]] == ["999.a", "1000.a"]
+
+
+def test_access_timezone_matches_xray_child(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    import time
+
+    from xray import XRayCore
+
+    monkeypatch.setattr(XRayCore, "get_version", lambda self: "test")
+    monkeypatch.delenv("TZ", raising=False)
+    assert "TZ" not in XRayCore()._env
+    timestamp = 1780000000
+    try:
+        with monkeypatch.context() as env:
+            env.setenv(
+                "TZ", "Europe/Moscow" if time.gmtime(timestamp).tm_hour == time.localtime(timestamp).tm_hour else "UTC"
+            )
+            time.tzset()
+            child = XRayCore()
+            stamp = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import time; print(time.strftime('%Y/%m/%d %H:%M:%S', time.localtime({timestamp})))",
+                ],
+                env=child._env,
+                text=True,
+            ).strip()
+            log = tmp_path / "access"
+            log.touch()
+            queue = EventQueue(tmp_path / "events")
+            queue.follow(log, "one")
+            log.write_text(f"{stamp} from 10.1.1.1:42 accepted tcp:a:443 [in -> TORRENT] email: 1.a\n")
+            queue.read()
+            assert queue.batch()[0]["observed_at"] == timestamp
+            assert child._env["TZ"] == os.environ["TZ"]
+    finally:
+        time.tzset()
