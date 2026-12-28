@@ -5,7 +5,7 @@ on:
 
 jobs:
   build-docker-image:
-    if: github.ref == 'refs/heads/NPVPN-2554/node-v1.0.5'
+    if: github.ref == 'refs/heads/NPVPN-2554/node-v1.0.5-xray26.11.9'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -43,6 +43,6 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            npvpn/node:v1.0.5
-            ghcr.io/npvpn/node:v1.0.5
-          build-args: XRAY_VERSION=v26.10.21
+            npvpn/node:v1.0.5-xray26.11.9
+            ghcr.io/npvpn/node:v1.0.5-xray26.11.9
+          build-args: XRAY_VERSION=v26.11.9
