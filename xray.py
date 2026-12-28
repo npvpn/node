@@ -1,6 +1,9 @@
 import atexit
+from torrent_sockets import Registry
+from torrent_events import EventQueue, hot_state
 import hashlib
 import json
+import os
 import re
 import subprocess
 import threading
@@ -29,6 +32,8 @@ class XRayConfig(dict):
         self.ssl_key = SSL_KEY_FILE
         self.peer_ip = peer_ip
 
+        self.torrent_revision = config.pop("torrentRevision", None)
+        self.torrent_generation = config.pop("torrentGeneration", None)
         super().__init__(config)
         self._apply_logging()
         self._apply_api()
@@ -74,6 +79,8 @@ class XRayConfig(dict):
             ],
             "tag": "API"
         }
+        if self.torrent_generation:
+            self["api"]["services"].append("RoutingService")
         self["stats"] = {}
         inbound = {
             "listen": self.api_host,
@@ -145,6 +152,7 @@ class XRayCore:
         self.capture_inbounds = False
         self.restarting = False
 
+        self.events = None
         self._logs_buffer = deque(maxlen=100)
         self._temp_log_buffers = {}
         self._on_start_funcs = []
@@ -152,6 +160,10 @@ class XRayCore:
         self._env = {
             "XRAY_LOCATION_ASSET": assets_path
         }
+
+        # Access log timestamps have no UTC offset. Match the reader's local time.
+        if "TZ" in os.environ:
+            self._env["TZ"] = os.environ["TZ"]
 
         atexit.register(lambda: self.stop() if self.started else None)
 
@@ -164,11 +176,18 @@ class XRayCore:
             return m.groups()[0]
 
     def __capture_process_logs(self):
+        events = self.events
+        process = self.process
         def capture_and_debug_log():
-            while self.process:
-                output = self.process.stdout.readline()
+            while self.process is process:
+                output = process.stdout.readline()
                 if output:
                     output = output.strip()
+                    if events and not events.log:
+                        try:
+                            events.stdout(output)
+                        except Exception:
+                            logger.exception("Could not save Xray event")
                     self._logs_buffer.append(output)
                     for buf in list(self._temp_log_buffers.values()):
                         buf.append(output)
@@ -178,10 +197,15 @@ class XRayCore:
                     break
 
         def capture_only():
-            while self.process:
-                output = self.process.stdout.readline()
+            while self.process is process:
+                output = process.stdout.readline()
                 if output:
                     output = output.strip()
+                    if events and not events.log:
+                        try:
+                            events.stdout(output)
+                        except Exception:
+                            logger.exception("Could not save Xray event")
                     self._logs_buffer.append(output)
                     for buf in list(self._temp_log_buffers.values()):
                         buf.append(output)
@@ -230,6 +254,13 @@ class XRayCore:
             '-config',
             'stdin:'
         ]
+        self.events = None
+        if getattr(config, "torrent_generation", None):
+            queue = EventQueue("/var/lib/marzban-node/torrent-events.sqlite3")
+            queue.hot = hot_state(config)
+            queue.revision = config.torrent_revision
+            queue.follow(config["log"]["access"], config.torrent_generation)
+            self.events = queue
         self.process = subprocess.Popen(
             cmd,
             env=self._env,
@@ -239,6 +270,9 @@ class XRayCore:
             universal_newlines=True
         )
         process = self.process
+        if self.events:
+            self.events.registry = Registry(config)
+            self.events.registry.start(process)
         self.process.stdin.write(config.to_json())
         self.process.stdin.flush()
         self.process.stdin.close()
