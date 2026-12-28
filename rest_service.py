@@ -21,6 +21,7 @@ from managed_routes import ManagedCommand, ManagedRoutes, RouteID, attest_inboun
 from pydantic import model_validator
 from logger import logger
 from torrent_access import log_user
+from torrent_events import patch_hot
 from xray import XRayConfig, XRayCore
 
 @asynccontextmanager
@@ -144,19 +145,34 @@ class Service(object):
         }
 
     def torrent_sync(self, session_id: UUID = Body(embed=True), expected: str = Body(embed=True),
-                     revision: str | None = Body(default=None), state: dict | None = Body(default=None)):
+                     revision: str | None = Body(default=None), state: dict | None = Body(default=None),
+                     known_token: str | None = Body(default=None), patch: dict | None = Body(default=None)):
         with self._core_lock:
             self.match_session_id(session_id)
             events = self.core.events
             if not events or not self.core.started or events.revision != expected:
                 raise HTTPException(409, "Xray revision changed")
             if revision is None:
-                return events.hot
-            if not state or state.get("instance") != events.hot["instance"] or not revision.startswith(events.generation + "."):
-                raise HTTPException(409, "Xray instance or generation changed")
-            events.hot = {**events.hot, **{key: state[key] for key in ("routing","clients","outbounds")}}
+                if known_token == events.sync_token:
+                    return {"unchanged": True, "sync_token": events.sync_token}
+                return {**events.hot, "sync_token": events.sync_token}
+            if not revision.startswith(events.generation + "."):
+                raise HTTPException(409, "Xray generation changed")
+            if patch is not None:
+                if known_token != events.sync_token or state is not None:
+                    raise HTTPException(409, "Xray snapshot changed")
+                try:
+                    updated = patch_hot(events.hot, patch)
+                except ValueError as exc:
+                    raise HTTPException(422, "Invalid snapshot patch") from exc
+            else:
+                if not state or state.get("instance") != events.hot["instance"]:
+                    raise HTTPException(409, "Xray instance changed")
+                updated = {**events.hot, **{key: state[key] for key in ("routing","clients","outbounds")}}
+            events.hot = updated
             events.revision = revision
-            return {"revision": revision}
+            events.sync_token = str(uuid4())
+            return {"revision": revision, "sync_token": events.sync_token}
 
     def torrent_disconnect(self, session_id: UUID = Body(embed=True), generation: str = Body(embed=True),
                            instance: str = Body(default="", embed=True), email: str = Body(default="", embed=True),
