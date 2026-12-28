@@ -119,3 +119,5 @@ with `session_id`, IPv4 `address`, TCP `port`, `inbound_tag` and an optional UUI
 configuration given to the current Xray child and a listening socket owned by that
 child. The optional UUID is matched against the clients configured at process start.
 HandlerService user changes after startup are outside this observation.
+
+[Командный процесс и настройка агентов](https://github.com/npvpn/process) доступны участникам команды.
